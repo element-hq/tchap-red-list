@@ -13,7 +13,7 @@
 # limitations under the License.
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 import attr
 from synapse.module_api import (
@@ -23,11 +23,13 @@ from synapse.module_api import (
     P,
     T,
     UserProfile,
-    cached,
 )
 from synapse.module_api.errors import ConfigError, SynapseError
 from synapse.storage.database import LoggingTransaction
 from typing_extensions import Concatenate
+
+from tchap_red_list._base import RedListBase
+from tchap_red_list._servlets import TchapRedListAdminServlet, register_red_list_admin_resource
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +41,10 @@ class RedListManagerConfig:
     use_email_account_validity: bool = False
 
 
-class RedListManager:
-    def __init__(
-        self, config: RedListManagerConfig, api: ModuleApi, setup_db: bool = True
-    ):
+class RedListManager(RedListBase):
+    def __init__(self, config: RedListManagerConfig, api: ModuleApi, setup_db: bool = True):
         # Keep a reference to the config and Module API
-        self._api = api
-        self.server_name = self._api.server_name
+        super().__init__(api)
         self._config = config
         self._state_storage_controller = self._api._hs.get_storage_controllers().state
 
@@ -59,6 +58,8 @@ class RedListManager:
         )
 
         self._api.register_cached_function(self._get_user_status)
+
+        register_red_list_admin_resource(self._api)
 
         if setup_db:
             # Set up the storage layer
@@ -109,11 +110,7 @@ class RedListManager:
                 # data.
                 await self._make_addition_permanent(user_id)
         else:
-            if desired_status is True:
-                await self._add_to_red_list(user_id)
-            else:
-                await self._remove_from_red_list(user_id)
-
+            await self._set_user_status(user_id, desired_status)
 
 
     async def check_user_in_red_list(self, user_profile: UserProfile) -> bool:
@@ -149,9 +146,9 @@ class RedListManager:
             sql = """
             INSERT INTO tchap_red_list(user_id, because_expired) VALUES(?, ?)
             """
-            for user in expired_users_not_in_red_list:
-                txn.execute(sql, (user, True))
-                logger.debug("Add expired user %s to red list", user)
+            for expired_user in expired_users_not_in_red_list:
+                txn.execute(sql, (expired_user, True))
+                logger.debug("Add expired user %s to red list", expired_user)
 
             return expired_users_not_in_red_list
 
@@ -251,35 +248,6 @@ class RedListManager:
             setup_db_txn,
         )
 
-    async def _add_to_red_list(
-        self,
-        user_id: str,
-        because_expired: bool = False,
-    ) -> None:
-        """Add the given user to the red list.
-
-        Args:
-            user_id: the user to add to the red list.
-            because_expired: whether the user is being added as a result of their
-                account expiring.
-        """
-
-        def _add_to_red_list_txn(txn: LoggingTransaction) -> None:
-            sql = """
-            INSERT INTO tchap_red_list(user_id, because_expired) VALUES (?, ?)
-            """
-            txn.execute(sql, (user_id, because_expired))
-
-        await self._api.run_db_interaction(
-            "tchap_red_list_add",
-            _add_to_red_list_txn,
-        )
-        await self._api.invalidate_cache(self._get_user_status, (user_id,))
-
-        # If there is a room used for user discovery, make them leave it.
-        await self._maybe_change_membership_in_discovery_room(user_id, "leave")
-        logger.debug("Add user %s to red list", user_id)
-
     async def _make_addition_permanent(self, user_id: str) -> None:
         """Update a user's addition to the red list to make it permanent so it's not
         removed automatically when the user renews their account.
@@ -301,65 +269,6 @@ class RedListManager:
             make_addition_permanent,
         )
         await self._api.invalidate_cache(self._get_user_status, (user_id,))
-
-    async def _remove_from_red_list(self, user_id: str) -> None:
-        """Remove the given user from the red list.
-
-        Args:
-            user_id: the user to remove from the red list.
-        """
-
-        def _remove_from_red_list_txn(txn: LoggingTransaction) -> None:
-            sql = """
-            DELETE FROM tchap_red_list WHERE user_id = ?
-            """
-            txn.execute(sql, (user_id,))
-
-        await self._api.run_db_interaction(
-            "tchap_red_list_remove",
-            _remove_from_red_list_txn,
-        )
-
-        await self._api.invalidate_cache(self._get_user_status, (user_id,))
-
-        # If there is a room used for user discovery, make them join it.
-        await self._maybe_change_membership_in_discovery_room(user_id, "join")
-        logger.debug("Remove user %s from red list", user_id)
-
-    @cached()
-    async def _get_user_status(self, user_id: str) -> Tuple[bool, bool]:
-        """Whether the given user is in the red list, and if so whether they have been
-        added as a result of their account expiring.
-
-        Args:
-            user_id: the user to check.
-
-        Returns:
-            A tuple with the following values:
-                * a boolean indicating whether the user is in the red list
-                * a boolean indicating whether the user was added to the red list as a
-                  result of their account expiring. Always False if the first value of
-                  the tuple is False.
-        """
-
-        def _get_user_status_txn(txn: LoggingTransaction) -> Tuple[bool, bool]:
-            row = DatabasePool.simple_select_one_txn(
-                txn=txn,
-                table="tchap_red_list",
-                keyvalues={"user_id": user_id},
-                retcols=["because_expired"],
-                allow_none=True,
-            )
-
-            if row is None:
-                return False, False
-
-            return True, bool(row[0])
-
-        return await self._api.run_db_interaction(
-            "tchap_red_list_get_status",
-            _get_user_status_txn,
-        )
 
     async def _get_visible_users(
         self, desc: str, select_users: Callable[Concatenate[LoggingTransaction, P], T]

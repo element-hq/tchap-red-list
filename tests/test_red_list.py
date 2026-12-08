@@ -210,7 +210,7 @@ class RedListTestCase(aiounittest.AsyncTestCase):
             The return values from create_module.
         """
         module, api, _ = await create_module(config)
-        await module._add_to_red_list(self.user_id)
+        await module._set_user_status(self.user_id, True)
         # Reset the mocks, so the action we just performed doesn't interfere with the
         # call counts.
         api.run_db_interaction.reset_mock()
