@@ -26,13 +26,9 @@ Then alter your homeserver configuration, adding to your `modules` configuration
 modules:
   - module: tchap_red_list.RedListManager
     config:
-      # ID of the room used for user discovery.
-      # Optional, defaults to no room.
-      discovery_room: "!someroom:example.com"
       # Whether to enable compatibility with the synapse-email-account-validity module.
       # Optional, defaults to false.
       use_email_account_validity: false
-      sync_user_batch_size: 1000
 ```
 
 

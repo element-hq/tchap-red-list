@@ -16,7 +16,6 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import attr
-from synapse.api.errors import LimitExceededError
 from synapse.module_api import (
     DatabasePool,
     JsonDict,
@@ -37,9 +36,7 @@ ACCOUNT_DATA_TYPE = "im.vector.hide_profile"
 
 @attr.s(auto_attribs=True, frozen=True)
 class RedListManagerConfig:
-    discovery_room: Optional[str] = None
     use_email_account_validity: bool = False
-    sync_user_batch_size: int = 100
 
 
 class RedListManager:
@@ -51,7 +48,6 @@ class RedListManager:
         self.server_name = self._api.server_name
         self._config = config
         self._state_storage_controller = self._api._hs.get_storage_controllers().state
-        self.clock = self._api._hs.get_clock()
 
         # Register callbacks
         self._api.register_account_data_callbacks(
@@ -78,16 +74,6 @@ class RedListManager:
             self._api.looping_background_call(
                 self._remove_renewed_users, 60 * 60 * 1000
             )
-            if self._config.discovery_room:
-                self._api.looping_background_call(
-                    self._update_discovery_room_with_email_account_validity,
-                    60 * 60 * 1000,
-                )
-        else:
-            if self._config.discovery_room:
-                self._api.looping_background_call(
-                    self._update_discovery_room, 60 * 60 * 1000
-                )
 
     @staticmethod
     def parse_config(config: Dict[str, Any]) -> RedListManagerConfig:
@@ -128,45 +114,7 @@ class RedListManager:
             else:
                 await self._remove_from_red_list(user_id)
 
-    async def _maybe_change_membership_in_discovery_room(
-        self, user_id: str, membership: str
-    ) -> None:
-        """Change a user's membership in the discovery room.
 
-        Does nothing if no discover room has been configured.
-
-        Args:
-            user_id: the user to change the membership of.
-            membership: the membership to set for this user.
-        """
-        if self._config.discovery_room is None:
-            return
-
-        for retry_nb in range(1, 11):
-            try:
-                await self._api.update_room_membership(
-                    sender=user_id,
-                    target=user_id,
-                    room_id=self._config.discovery_room,
-                    new_membership=membership,
-                )
-                break
-            except LimitExceededError:
-                logger.warning(
-                    "Update discovery room : %s - %s - %s - RateLimit has been reached",
-                    user_id,
-                    membership,
-                    retry_nb,
-                )
-                await self.clock.sleep(0.5 * retry_nb)
-            except RuntimeError as e:
-                logger.warning(
-                    "Cannot update discovery room : %s - %s : %s",
-                    user_id,
-                    membership,
-                    e,
-                )
-                break
 
     async def check_user_in_red_list(self, user_profile: UserProfile) -> bool:
         """Check if a user should be in the red list, which means they need to be hidden
@@ -217,7 +165,6 @@ class RedListManager:
         # Make the expired users leave the discovery room if there's one.
         for user in users_added:
             await self._api.invalidate_cache(self._get_user_status, (user,))
-            await self._maybe_change_membership_in_discovery_room(user, "leave")
         logger.info(
             "Add expired users to red list is completed : %s have been added",
             len(users_added),
@@ -273,11 +220,6 @@ class RedListManager:
         )
         for user in users_removed:
             await self._api.invalidate_cache(self._get_user_status, (user,))
-
-        # Make the renewed users re-join the discovery room if there's one.
-        for user in users_removed:
-            await self._maybe_change_membership_in_discovery_room(user, "join")
-            logger.debug("Add renewed user %s to discovery room", user)
 
     async def _setup_db(self) -> None:
         """Create the table needed to store the red list data.
@@ -485,79 +427,4 @@ class RedListManager:
         return await self._get_visible_users(
             "get_visible_users_not_expired_not_in_red_list",
             select_users_not_expired_not_in_red_list_txn,
-        )
-
-    async def _update_discovery_room(self) -> None:
-        if not self._config.discovery_room:
-            return
-        logger.info(
-            "Add missing users to discovery room: %s", self._config.discovery_room
-        )
-
-        visible_users = await self._get_visible_users_not_in_red_list()
-        logger.debug("Number of users on homeserver: %s", len(visible_users))
-        joined_members_with_profile = (
-            await self._state_storage_controller.get_users_in_room_with_profiles(
-                self._config.discovery_room
-            )
-        )
-        joined_members = joined_members_with_profile.keys()
-        logger.debug("Number of users in discovery room: %s", len(joined_members))
-        users_missing_in_room = set(visible_users).difference(set(joined_members))
-        logger.info(
-            "Number of missing users in discovery room: %s", len(users_missing_in_room)
-        )
-        users_missing_in_room_batch = list(users_missing_in_room)[
-            : self._config.sync_user_batch_size
-        ]
-        for index, user_id in enumerate(users_missing_in_room_batch):
-            await self._maybe_change_membership_in_discovery_room(user_id, "join")
-            logger.info(
-                "%s/%s Adding user %s in discovery room",
-                index + 1,
-                len(users_missing_in_room_batch),
-                user_id,
-            )
-        logger.info(
-            "Add missing users to discovery room: %s is completed",
-            self._config.discovery_room,
-        )
-
-    async def _update_discovery_room_with_email_account_validity(self) -> None:
-        if (
-            not self._config.discovery_room
-            or not self._config.use_email_account_validity
-        ):
-            return
-        logger.info(
-            "Add missing users to discovery room: %s", self._config.discovery_room
-        )
-
-        visible_users = await self._get_visible_users_not_expired_not_in_red_list()
-        logger.debug("Number of users on homeserver: %s", len(visible_users))
-        joined_members_with_profile = (
-            await self._state_storage_controller.get_users_in_room_with_profiles(
-                self._config.discovery_room
-            )
-        )
-        joined_members = joined_members_with_profile.keys()
-        logger.debug("Number of users in discovery room: %s", len(joined_members))
-        users_missing_in_room = set(visible_users).difference(set(joined_members))
-        logger.info(
-            "Number of missing users in discovery room: %s", len(users_missing_in_room)
-        )
-        users_missing_in_room_batch = list(users_missing_in_room)[
-            : self._config.sync_user_batch_size
-        ]
-        for index, user_id in enumerate(users_missing_in_room_batch):
-            await self._maybe_change_membership_in_discovery_room(user_id, "join")
-            logger.info(
-                "%s/%s Adding user %s in discovery room",
-                index + 1,
-                len(users_missing_in_room_batch),
-                user_id,
-            )
-        logger.info(
-            "Add missing users to discovery room: %s is completed",
-            self._config.discovery_room,
         )
